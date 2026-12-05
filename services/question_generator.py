@@ -62,8 +62,10 @@ import time
 import threading
 from datetime import datetime, timezone
 from typing import Optional
+from flask import Flask
+from extensions import db
+from models.tables import QuizQuestionSet
 
-from supabase import Client, create_client
 
 from config.settings import settings
 
@@ -188,7 +190,7 @@ def _get_groq():
     return _groq_client
 
 
-def _call_llm(prompt: str, temperature: float = 0.4, max_tokens: int = 1800) -> str:
+def _call_llm(prompt: str, temperature: float = 0.4, max_tokens: int = 8192) -> str:
     """Call the configured AI provider. Applies rate limiting for Gemini."""
     provider = getattr(settings, "AI_PROVIDER", "gemini")
 
@@ -474,72 +476,70 @@ def generate_questions(language: str, difficulty: str) -> list[dict]:
 
     for attempt in range(1, 4):
         try:
-            raw    = _call_llm(prompt, temperature=temp, max_tokens=1800)
+            raw = _call_llm(prompt, temperature=temp, max_tokens=8192)
             result = _parse_response(raw)
             logger.info("  [%s] questions generated (attempt %d)", label, attempt)
             return result
         except (json.JSONDecodeError, ValueError) as exc:
             last_err = exc
             logger.warning("  [%s] attempt %d/3 failed: %s", label, attempt, exc)
+            logger.warning("  RAW (first 600 chars): %s", (raw or "")[:600])
 
     raise ValueError(f"[{label}] all 3 attempts failed: {last_err}")
 
-
 # ═══════════════════════════════════════════════════════════════════════════════
-#  SECTION 8 — SUPABASE HELPERS
+#  SECTION 8 — POSTGRESQL HELPERS
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def _db() -> Client:
-    if not settings.SUPABASE_URL or not settings.SUPABASE_SERVICE_KEY:
-        raise EnvironmentError("Set SUPABASE_URL and SUPABASE_SERVICE_KEY in .env")
-    return create_client(settings.SUPABASE_URL, settings.SUPABASE_SERVICE_KEY)
+def _make_app() -> Flask:
+    """Minimal Flask app so SQLAlchemy works in this standalone CLI."""
+    app = Flask(__name__)
+    app.config["SQLALCHEMY_DATABASE_URI"] = settings.DATABASE_URL
+    app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+    db.init_app(app)
+    return app
 
 
-def _fetch_row(db: Client, label: str) -> Optional[dict]:
-    """Return the existing row for *label*, or None if missing."""
-    rows = (
-        db.table(_TABLE)
-        .select("label, generated_at")
-        .eq("label", label)
-        .limit(1)
-        .execute()
-    )
-    return rows.data[0] if rows.data else None
+def _fetch_row(label: str) -> Optional[QuizQuestionSet]:
+    return QuizQuestionSet.query.filter_by(label=label).first()
 
 
-def _row_age_days(row: dict) -> Optional[float]:
-    try:
-        ts = datetime.fromisoformat(row["generated_at"])
-        if ts.tzinfo is None:
-            ts = ts.replace(tzinfo=timezone.utc)
-        return (datetime.now(timezone.utc) - ts).total_seconds() / 86_400
-    except (KeyError, ValueError):
+def _row_age_days(row: QuizQuestionSet) -> Optional[float]:
+    ts = row.generated_at
+    if ts is None:
         return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - ts).total_seconds() / 86_400
 
 
-def _upsert(db: Client, language: str, difficulty: str, questions: list[dict]) -> None:
-    """
-    Insert or replace the row for this label.
-    Conflict target: label (UNIQUE).
-    """
-    db.table(_TABLE).upsert(
-        {
-            "label":        make_label(language, difficulty),
-            "language":     language.lower(),
-            "difficulty":   difficulty.lower(),
-            "flow":         flow_for(difficulty),
-            "questions":    questions,
-            "generated_at": datetime.now(timezone.utc).isoformat(),
-        },
-        on_conflict="label",
-    ).execute()
+def _upsert(language: str, difficulty: str, questions: list[dict]) -> None:
+    """Insert or replace the row for this label (label is UNIQUE)."""
+    label = make_label(language, difficulty)
+    now   = datetime.now(timezone.utc)
+    row   = _fetch_row(label)
+
+    if row:
+        row.questions    = questions
+        row.flow         = flow_for(difficulty)
+        row.generated_at = now
+    else:
+        db.session.add(QuizQuestionSet(
+            label        = label,
+            language     = language.lower(),
+            difficulty   = difficulty.lower(),
+            flow         = flow_for(difficulty),
+            questions    = questions,
+            generated_at = now,
+        ))
+    db.session.commit()
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  SECTION 9 — STATUS REPORTER
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def print_status(db: Client) -> None:
+def print_status() -> None:
     """Print a table showing which labels are stored, complete, and fresh."""
     print("\n── Quiz Question Store Status ──────────────────────────────────────")
     print(f"  {'label':<28}  {'flow':<10}  {'stored?':<10}  age")
@@ -548,7 +548,7 @@ def print_status(db: Client) -> None:
     total = 0
     for language, difficulty in GENERATION_PRIORITY:
         label = make_label(language, difficulty)
-        row   = _fetch_row(db, label)
+        row   = _fetch_row(label)
         age   = _row_age_days(row) if row else None
 
         stored_mark = "✓  yes" if row else "✗  missing"
@@ -591,8 +591,7 @@ def run(
         lang_filter: Only process this language (case-insensitive).
         diff_filter: Only process this difficulty.
     """
-    db = _db()
-    logger.info("Connected to Supabase ✓")
+    logger.info("Connected to Database ✓")
 
     work = [
         (lang, diff)
@@ -637,7 +636,7 @@ def run(
         )
 
         # Check existing row
-        existing = _fetch_row(db, result.label)
+        existing = _fetch_row(result.label)
         if existing and not force:
             age = _row_age_days(existing)
             if age is not None and age < REFRESH_DAYS:
@@ -650,10 +649,11 @@ def run(
         # Generate and store
         try:
             questions = generate_questions(language, difficulty)
-            _upsert(db, language, difficulty, questions)
+            _upsert(language, difficulty, questions)
             result.saved = True
             logger.info("  ✓  5 questions saved  [label=%s]", result.label)
         except Exception as exc:
+            db.session.rollback()
             result.error = str(exc)
             logger.error("  ✗  FAILED: %s", exc)
 
@@ -717,7 +717,10 @@ examples:
 
 if __name__ == "__main__":
     args = _build_parser().parse_args()
-    if args.status:
-        print_status(_db())
-        sys.exit(0)
-    run(force=args.force, lang_filter=args.lang, diff_filter=args.diff)
+    app = _make_app()
+    with app.app_context():
+        db.create_all()          # creates quiz_questions if it doesn't exist yet
+        if args.status:
+            print_status()
+            sys.exit(0)
+        run(force=args.force, lang_filter=args.lang, diff_filter=args.diff)

@@ -17,20 +17,28 @@ Public API:
     → bool   True if sent successfully, False on error.
 """
 
-import smtplib
+import html as _html
 import logging
+import os
+import re
+import smtplib
+import threading
+import time
+from datetime import datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from datetime import datetime
 from typing import Optional
 
-import resend
-
 from config.settings import settings
+from extensions import db
 from models.lead import GradedResult
+from models.tables import EmailOutbox
 
 logger = logging.getLogger(__name__)
 
+MAX_ATTEMPTS     = 5
+BACKOFF_MINUTES  = [1, 5, 15, 60, 240]   # delay after attempt 1, 2, 3, ...
+SMTP_TIMEOUT     = 15
 
 # ── Email template builder ────────────────────────────────────────────────────
 
@@ -201,96 +209,176 @@ This email was sent by the Lingua Tutor platform.
 </html>
 """
     return plain, html
+# ── Providers (raise on failure; the outbox records the error) ────────────────
 
-
-# ── Gmail SMTP sender ─────────────────────────────────────────────────────────
-
-def _send_via_gmail(
-    to_email: str,
-    to_name: str,
-    subject: str,
-    plain_body: str,
-    html_body: str,
-) -> bool:
-    """
-    Send an email using Gmail SMTP with TLS (port 587).
-
-    Requires:
-        GMAIL_SENDER       — your Gmail address
-        GMAIL_APP_PASSWORD — 16-character App Password (not your real password)
-                             https://myaccount.google.com/apppasswords
-
-    Returns:
-        True on success, False on any SMTP error.
-    """
+def _send_via_gmail(to_email, to_name, subject, plain, html) -> None:
     if not settings.GMAIL_SENDER or not settings.GMAIL_APP_PASSWORD:
-        logger.error("Gmail credentials not configured. Set GMAIL_SENDER and GMAIL_APP_PASSWORD.")
-        return False
+        raise RuntimeError("GMAIL_SENDER / GMAIL_APP_PASSWORD not configured")
 
     msg = MIMEMultipart("alternative")
-    msg["Subject"] = subject
-    msg["From"]    = f"{settings.TUTOR_NAME} <{settings.GMAIL_SENDER}>"
-    msg["To"]      = f"{to_name} <{to_email}>"
-    msg["Reply-To"] = settings.GMAIL_SENDER
+    msg["Subject"]  = subject
+    msg["From"]     = f"{settings.TUTOR_NAME} <{settings.GMAIL_SENDER}>"
+    msg["To"]       = f"{to_name} <{to_email}>" if to_name else to_email
+    msg["Reply-To"] = settings.TUTOR_EMAIL or settings.GMAIL_SENDER
+    msg.attach(MIMEText(plain, "plain", "utf-8"))
+    msg.attach(MIMEText(html,  "html",  "utf-8"))
 
-    msg.attach(MIMEText(plain_body, "plain", "utf-8"))
-    msg.attach(MIMEText(html_body,  "html",  "utf-8"))
+    with smtplib.SMTP("smtp.gmail.com", 587, timeout=SMTP_TIMEOUT) as server:
+        server.ehlo()
+        server.starttls()
+        server.login(settings.GMAIL_SENDER, settings.GMAIL_APP_PASSWORD)
+        server.sendmail(settings.GMAIL_SENDER, [to_email], msg.as_string())
 
+
+def _send_via_resend(to_email, to_name, subject, plain, html) -> None:
+    if not settings.RESEND_API_KEY:
+        raise RuntimeError("RESEND_API_KEY not configured")
+    import resend                       # lazy: only needed if you use Resend
+    resend.api_key = settings.RESEND_API_KEY
+    resend.Emails.send({
+        "from":     f"{settings.TUTOR_NAME} <{settings.RESEND_FROM_EMAIL}>",
+        "to":       [f"{to_name} <{to_email}>" if to_name else to_email],
+        "subject":  subject,
+        "text":     plain,
+        "html":     html,
+        "reply_to": settings.TUTOR_EMAIL or settings.RESEND_FROM_EMAIL,
+    })
+
+
+def _deliver(to_email, to_name, subject, plain, html) -> None:
+    provider = settings.EMAIL_PROVIDER
+    if provider == "gmail":
+        _send_via_gmail(to_email, to_name, subject, plain, html)
+    elif provider == "resend":
+        _send_via_resend(to_email, to_name, subject, plain, html)
+    else:
+        raise RuntimeError(f"Unknown EMAIL_PROVIDER '{provider}' (use 'gmail' or 'resend')")
+
+
+# ── Outbox ────────────────────────────────────────────────────────────────────
+
+def _enqueue(to_email, to_name, subject, plain, html) -> EmailOutbox:
+    row = EmailOutbox(
+        to_email=to_email.strip(), to_name=to_name or None,
+        subject=subject, text_body=plain, html_body=html,
+    )
+    db.session.add(row)
+    db.session.commit()
+    return row
+
+
+def _attempt(row: EmailOutbox) -> bool:
+    """Try to deliver one outbox row and record the outcome."""
+    now = datetime.now(timezone.utc)
+    row.attempts = (row.attempts or 0) + 1
     try:
-        with smtplib.SMTP("smtp.gmail.com", 587) as server:
-            server.ehlo()
-            server.starttls()
-            server.login(settings.GMAIL_SENDER, settings.GMAIL_APP_PASSWORD)
-            server.sendmail(settings.GMAIL_SENDER, to_email, msg.as_string())
-        logger.info("Gmail: email sent to %s", to_email)
-        return True
-    except smtplib.SMTPException as exc:
-        logger.error("Gmail SMTP error: %s", exc)
-        return False
+        _deliver(row.to_email, row.to_name, row.subject, row.text_body, row.html_body or row.text_body)
+        row.status, row.sent_at, row.last_error = "sent", now, None
+        ok = True
+        logger.info("Email sent to %s (outbox %s)", row.to_email, row.id)
+    except Exception as exc:
+        ok = False
+        row.last_error = str(exc)[:500]
+        if row.attempts >= MAX_ATTEMPTS:
+            row.status = "failed"
+            logger.error("Email to %s permanently failed: %s", row.to_email, exc)
+        else:
+            delay = BACKOFF_MINUTES[min(row.attempts - 1, len(BACKOFF_MINUTES) - 1)]
+            row.next_attempt_at = now + timedelta(minutes=delay)
+            logger.warning("Email to %s failed (attempt %d), retry in %d min: %s",
+                           row.to_email, row.attempts, delay, exc)
+    try:
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        logger.exception("Could not update outbox row %s", row.id)
+    return ok
 
 
-# ── Resend API sender ─────────────────────────────────────────────────────────
+def flush_outbox(limit: int = 50) -> dict:
+    """Retry due pending emails. Needs an app context."""
+    now  = datetime.now(timezone.utc)
+    rows = (
+        EmailOutbox.query
+        .filter(EmailOutbox.status == "pending", EmailOutbox.next_attempt_at <= now)
+        .order_by(EmailOutbox.created_at)
+        .limit(limit)
+        .all()
+    )
+    sent = sum(1 for r in rows if _attempt(r))
+    return {"tried": len(rows), "sent": sent, "still_pending": len(rows) - sent}
 
-def _send_via_resend(
-    to_email: str,
-    to_name: str,
+
+def start_outbox_worker(app, interval_seconds: int = 60) -> None:
+    """Background retry loop. Call once from your app factory (single process only)."""
+    # Flask's debug reloader runs the app twice; only start in the real child.
+    if app.debug and os.environ.get("WERKZEUG_RUN_MAIN") != "true":
+        return
+
+    def loop():
+        while True:
+            time.sleep(interval_seconds)
+            with app.app_context():
+                try:
+                    flush_outbox()
+                except Exception:
+                    db.session.rollback()
+                    logger.exception("Outbox worker error")
+
+    threading.Thread(target=loop, daemon=True, name="email-outbox").start()
+    logger.info("Email outbox worker started (every %ds)", interval_seconds)
+
+
+# ── Generic text → branded HTML ───────────────────────────────────────────────
+
+def _text_to_html(text: str, button_url: Optional[str] = None, button_label: str = "Open") -> str:
+    body = _html.escape(text)
+    body = re.sub(r'(https?://[^\s<]+)', r'<a href="\1" style="color:#C9973A;">\1</a>', body)
+    body = body.replace("\n", "<br>")
+    button = (
+        f'<p style="text-align:center;margin:24px 0;"><a href="{_html.escape(button_url)}" '
+        f'style="background:#0D1B2A;color:#fff;text-decoration:none;padding:14px 32px;'
+        f'border-radius:10px;font-weight:600;display:inline-block;">{_html.escape(button_label)}</a></p>'
+        if button_url else ""
+    )
+    return f"""<!DOCTYPE html><html><body style="margin:0;padding:24px 12px;background:#F5F0E8;font-family:Arial,sans-serif;">
+<table width="100%" cellpadding="0" cellspacing="0"><tr><td align="center">
+<table width="600" style="max-width:600px;width:100%;background:#fff;border-radius:16px;overflow:hidden;">
+<tr><td style="background:#0D1B2A;padding:22px;text-align:center;color:#fff;font-size:22px;font-weight:700;">
+Lingua<span style="color:#C9973A;">.</span></td></tr>
+<tr><td style="padding:28px 32px;color:#374151;font-size:15px;line-height:1.6;">{body}{button}</td></tr>
+<tr><td style="background:#F5F0E8;padding:14px;text-align:center;font-size:12px;color:#9CA3AF;">
+Sent by {_html.escape(settings.TUTOR_NAME)} via Lingua</td></tr>
+</table></td></tr></table></body></html>"""
+
+
+# ── Public API ────────────────────────────────────────────────────────────────
+
+def send_email(
+    to: str,
     subject: str,
-    plain_body: str,
-    html_body: str,
+    text_body: str,
+    html_body: Optional[str] = None,
+    context_data: Optional[dict] = None,
+    to_name: Optional[str] = None,
 ) -> bool:
     """
-    Send an email via the Resend API.
-
-    Requires:
-        RESEND_API_KEY   — API key from resend.com
-        RESEND_FROM_EMAIL — verified sender address (must match your Resend domain)
-
-    Returns:
-        True on success, False on any API error.
+    Queue an email in PostgreSQL and try to send it immediately.
+    Returns True if delivered now; False means it is queued for retry
+    (the caller should NOT treat that as lost).
     """
-    if not settings.RESEND_API_KEY:
-        logger.error("RESEND_API_KEY is not set.")
-        return False
+    ctx = context_data or {}
+    if html_body is None:
+        if ctx.get("reset_url"):
+            html_body = _text_to_html(text_body, ctx["reset_url"], "Reset Password")
+        elif ctx.get("meet_link") and str(ctx["meet_link"]).startswith("http"):
+            html_body = _text_to_html(text_body, ctx["meet_link"], "Join Session")
+        else:
+            html_body = _text_to_html(text_body)
 
-    resend.api_key = settings.RESEND_API_KEY
+    row = _enqueue(to, to_name or ctx.get("student_name"), subject, text_body, html_body)
+    return _attempt(row)
 
-    try:
-        response = resend.Emails.send({
-            "from":    f"{settings.TUTOR_NAME} <{settings.RESEND_FROM_EMAIL}>",
-            "to":      [f"{to_name} <{to_email}>"],
-            "subject": subject,
-            "text":    plain_body,
-            "html":    html_body,
-            "reply_to": settings.TUTOR_EMAIL or settings.RESEND_FROM_EMAIL,
-        })
-        logger.info("Resend: email sent. id=%s", response.get("id"))
-        return True
-    except Exception as exc:
-        logger.error("Resend API error: %s", exc)
-        return False
-
-
-# ── Public function ───────────────────────────────────────────────────────────
 
 def send_booking_confirmation(
     student_email: str,
@@ -300,123 +388,43 @@ def send_booking_confirmation(
     booking_start: Optional[datetime],
     graded_result: Optional[GradedResult] = None,
 ) -> bool:
-    """
-    Send a booking confirmation email to the student.
-
-    Automatically chooses Gmail or Resend based on EMAIL_PROVIDER in .env.
-
-    Args:
-        student_email:  Recipient's email address.
-        student_name:   Recipient's display name.
-        language:       Target language (shown in subject & body).
-        meet_link:      Google Meet URL (may be None if calendar call failed).
-        booking_start:  Session start datetime (may be None).
-        graded_result:  Optional — includes quiz results in the email.
-
-    Returns:
-        True if the email was sent successfully, False otherwise.
-    """
-    subject = (
-        f"✅ Your {language} lesson is confirmed"
-        + (
-            f" — Level {graded_result.cefr_level}"
-            if graded_result
-            else ""
-        )
+    """Booking confirmation with quiz results. Used by /submit-quiz."""
+    subject = f"✅ Your {language} lesson is confirmed" + (
+        f" — Level {graded_result.cefr_level}" if graded_result else ""
     )
-
     plain, html = _build_email_content(
-        student_name=student_name,
-        language=language,
-        meet_link=meet_link,
-        booking_start=booking_start,
-        graded_result=graded_result,
+        student_name=student_name, language=language, meet_link=meet_link,
+        booking_start=booking_start, graded_result=graded_result,
         tutor_name=settings.TUTOR_NAME,
     )
+    row = _enqueue(student_email, student_name, subject, plain, html)
+    return _attempt(row)
 
-    provider = settings.EMAIL_PROVIDER
-    logger.info(
-        "Sending booking confirmation via %s to %s", provider, student_email
-    )
 
-    if provider == "gmail":
-        return _send_via_gmail(student_email, student_name, subject, plain, html)
-    elif provider == "resend":
-        return _send_via_resend(student_email, student_name, subject, plain, html)
-    else:
-        logger.error(
-            "Unknown EMAIL_PROVIDER '%s'. Set it to 'gmail' or 'resend'.", provider
-        )
-        return False
-    
-    
-# reset password email (no booking details, just a reset link)
-def send_password_reset_email(student_email: str, student_name: str, reset_link: str) -> bool:
-    subject = "Reset your Lingua password"
+# ── CLI: python -m services.email_service --flush | --status | --test you@x.com
+if __name__ == "__main__":
+    import argparse
+    from flask import Flask
 
-    plain = f"""Hello {student_name or 'there'},
+    p = argparse.ArgumentParser()
+    p.add_argument("--flush",  action="store_true", help="retry due pending emails")
+    p.add_argument("--status", action="store_true", help="show outbox counts")
+    p.add_argument("--test",   metavar="EMAIL",     help="send a test email")
+    args = p.parse_args()
 
-We received a request to reset your password.
+    logging.basicConfig(level=logging.INFO)
+    app = Flask(__name__)
+    app.config["SQLALCHEMY_DATABASE_URI"] = settings.DATABASE_URL
+    app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+    db.init_app(app)
 
-Reset your password:
-{reset_link}
-
-This link will expire soon and can only be used once.
-
-If you did not request this, you can safely ignore this email.
-
-{settings.TUTOR_NAME}
-"""
-
-    html = f"""
-    <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #111;">
-      <h2>Reset your password</h2>
-      <p>Hello {student_name or 'there'},</p>
-      <p>We received a request to reset your password.</p>
-      <p>
-        <a href="{reset_link}" style="display:inline-block;padding:12px 18px;background:#C8922A;color:#111;text-decoration:none;border-radius:10px;font-weight:700;">
-          Reset Password
-        </a>
-      </p>
-      <p>If the button does not work, use this link:</p>
-      <p><a href="{reset_link}">{reset_link}</a></p>
-      <p>This link will expire soon and can only be used once.</p>
-      <p>If you did not request this, you can safely ignore this email.</p>
-      <p>{settings.TUTOR_NAME}</p>
-    </div>
-    """
-
-    try:
-        if settings.EMAIL_PROVIDER == "gmail":
-            msg = MIMEMultipart("alternative")
-            msg["Subject"] = subject
-            msg["From"] = settings.GMAIL_SENDER
-            msg["To"] = student_email
-            msg.attach(MIMEText(plain, "plain"))
-            msg.attach(MIMEText(html, "html"))
-
-            with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-                server.login(settings.GMAIL_SENDER, settings.GMAIL_APP_PASSWORD)
-                server.sendmail(settings.GMAIL_SENDER, student_email, msg.as_string())
-
-            logger.info("Password reset email sent via Gmail to %s", student_email)
-            return True
-
-        if settings.EMAIL_PROVIDER == "resend":
-            params = {
-                "from": settings.RESEND_FROM_EMAIL,
-                "to": [student_email],
-                "subject": subject,
-                "html": html,
-                "text": plain,
-            }
-            resend.Emails.send(params)
-            logger.info("Password reset email sent via Resend to %s", student_email)
-            return True
-
-        logger.error("Unknown EMAIL_PROVIDER: %s", settings.EMAIL_PROVIDER)
-        return False
-
-    except Exception as exc:
-        logger.error("Failed to send password reset email to %s: %s", student_email, exc)
-        return False
+    with app.app_context():
+        db.create_all()          # creates email_outbox if missing
+        if args.test:
+            ok = send_email(args.test, "Lingua test email", "If you can read this, email works.")
+            print("sent" if ok else "queued for retry — see last_error in email_outbox")
+        if args.flush:
+            print(flush_outbox())
+        if args.status:
+            for s in ("pending", "sent", "failed"):
+                print(s, EmailOutbox.query.filter_by(status=s).count())

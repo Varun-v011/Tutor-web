@@ -24,7 +24,10 @@ class Settings:
     FLASK_SECRET_KEY: str  = os.getenv("FLASK_SECRET_KEY", "dev-secret-change-me")
     FLASK_PORT: int        = int(os.getenv("FLASK_PORT", "5000"))
     DEBUG: bool            = FLASK_ENV == "development"
-
+        # ── Database ──────────────────────────────────────────────────────────────
+    DATABASE_URL: str      = os.getenv("DATABASE_URL", "postgresql://lingua_user:yourpassword@localhost:3036/lingua_db")
+    JWT_SECRET_KEY: str    = os.getenv("JWT_SECRET_KEY", "change-this-in-production")
+    JWT_ACCESS_TOKEN_EXPIRES: int = int(os.getenv("JWT_ACCESS_TOKEN_EXPIRES", str(60 * 60 * 24 * 7)))
     # ── AI Provider ──────────────────────────────────────────────────────────
     # Switch between "gemini" and "groq" without touching ai_service.py
     AI_PROVIDER: str       = os.getenv("AI_PROVIDER", "gemini").lower()
@@ -46,6 +49,15 @@ class Settings:
     GOOGLE_CLIENT_SECRET: str = os.getenv("GOOGLE_CLIENT_SECRET", "")
     GOOGLE_PROJECT_ID: str = os.getenv("GOOGLE_PROJECT_ID", "")
 
+# Meeting Credentials
+    # ── Meetings ──────────────────────────────────────────────────────────────
+    MEETING_PROVIDER: str   = os.getenv("MEETING_PROVIDER", "google").lower()   # "jitsi" | "google"
+    JITSI_DOMAIN: str       = os.getenv("JITSI_DOMAIN", "localhost:8443")
+    JITSI_APP_ID: str       = os.getenv("JITSI_APP_ID", "lingua")
+    JITSI_APP_SECRET: str   = os.getenv("JITSI_APP_SECRET", "")
+    JITSI_XMPP_DOMAIN: str  = os.getenv("JITSI_XMPP_DOMAIN", "meet.jitsi")
+
+
 
     CALENDAR_TIMEZONE: str       = os.getenv("CALENDAR_TIMEZONE", "Asia/Kolkata")
     EVENT_DURATION_MINUTES: int  = int(os.getenv("EVENT_DURATION_MINUTES", "30"))
@@ -66,10 +78,10 @@ class Settings:
     TUTOR_NAME: str              = os.getenv("TUTOR_NAME", "Your Tutor")
     TUTOR_EMAIL: str             = os.getenv("TUTOR_EMAIL", "")
     
-    # ────Supabase────────────────────────────────────────────────────────────────────────
-    SUPABASE_URL: str            = os.getenv("SUPABASE_URL", "")
-    SUPABASE_SERVICE_KEY: str            = os.getenv("SUPABASE_SERVICE_KEY", "")
-    SUPABASE_TABLE: str          = os.getenv("SUPABASE_TABLE", "")
+    # # ────Supabase────────────────────────────────────────────────────────────────────────
+    # SUPABASE_URL: str            = os.getenv("SUPABASE_URL", "")
+    # SUPABASE_SERVICE_KEY: str            = os.getenv("SUPABASE_SERVICE_KEY", "")
+    # SUPABASE_TABLE: str          = os.getenv("SUPABASE_TABLE", "")
 
     # ── CORS ──────────────────────────────────────────────────────────────────
     # Comma-separated list of allowed frontend origins

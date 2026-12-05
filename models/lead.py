@@ -31,10 +31,10 @@ class QuizGenerateRequest(BaseModel):
 
 class QuizAnswer(BaseModel):
     """A single answer to one quiz question."""
-    question_id: int    = Field(..., ge=1, le=5)
-    question_text: str  = Field(..., min_length=0)
-    student_answer: str = Field(..., min_length=1, max_length=2000)
-    skill:          Optional[str] = None 
+    question_id:    int           = Field(..., ge=1, le=5)
+    question_text:  Optional[str] = None      # ignored; the server uses the stored question
+    student_answer: str           = Field(..., min_length=0, max_length=2000)
+    skill:          Optional[str] = None
 
 class QuizSubmitRequest(BaseModel):
     """
@@ -53,12 +53,13 @@ class QuizSubmitRequest(BaseModel):
         ..., min_length=1, max_length=5,
         description="List of answers, one per generated question",
     )
+    difficulty: str = Field(..., pattern=r"^(beginner|intermediate|advanced)$")
 
     # ── Booking slot chosen by the student ───────────────────────────────────
     # ISO 8601 format: "2025-08-15T14:00:00"
-    booking_start: datetime = Field(
-        ...,
-        description="Session start time in ISO 8601 format",
+    booking_start: Optional[datetime] = Field(
+        default=None,
+        description="Session start (ISO 8601). Omit for follow-up rounds to skip booking.",
     )
 
 
@@ -76,6 +77,7 @@ class GradedResult(BaseModel):
     strengths:       list[str]
     weaknesses:      list[str]
     recommendation:  str   = Field(..., description="AI-written 2–3 sentence study suggestion")
+    pending_review:  bool  = False   # True when open answers couldn't be auto-graded
     per_question:    list[dict] = Field(
         ...,
         description="[{question_id, score, feedback}, …] — one entry per answer",
@@ -124,8 +126,12 @@ class QuizGenerateResponse(BaseModel):
 
 class QuizSubmitResponse(BaseModel):
     """Returned by POST /submit-quiz on full success."""
-    message:       str
-    graded_result: GradedResult
-    meet_link:     Optional[str]  = None
-    booking_start: Optional[str]  = None
-    email_sent:    bool           = False
+    message:            str
+    graded_result:      GradedResult
+    meet_link:          Optional[str]  = None
+    booking_start:      Optional[str]  = None
+    email_sent:         bool           = False
+    promotion_eligible: bool           = False
+    next_difficulty:    Optional[str]  = None
+    next_questions:     Optional[list[dict]] = None
+    mastered_top_level: bool           = False

@@ -1,223 +1,279 @@
-# routes/student_auth.py
-import base64
-import json
-import logging
-import uuid
+"""
+routes/student_auth.py — migrated from Supabase auth to local JWT (Flask-JWT-Extended).
 
+Endpoints:
+  POST /auth/student/register  — create account + return JWT
+  POST /auth/student/login     — email/password login + return JWT
+  POST /auth/student/sync      — kept for compatibility; now issues/refreshes JWT from body
+  POST /auth/student/me        — verify JWT, return student profile
+  POST /auth/student/logout    — client-side; just returns ok
+  POST /auth/student/forgot-password  — sends reset token via email
+  POST /auth/student/reset-password   — consumes reset token, sets new password
+"""
+import logging
+import secrets
+import uuid
+from datetime import datetime, timezone, timedelta
+
+import bcrypt
 from flask import Blueprint, jsonify, request
-from supabase import create_client
+from flask_jwt_extended import (
+    create_access_token,
+    decode_token,
+    jwt_required,
+    get_jwt_identity,
+)
 
 from config.settings import settings
+from extensions import db
+from models.tables import Student, PasswordResetToken
 
 logger = logging.getLogger(__name__)
-
 student_auth_bp = Blueprint("student_auth", __name__, url_prefix="/auth/student")
-supabase = create_client(settings.SUPABASE_URL, settings.SUPABASE_SERVICE_KEY)
 
 STUDENT_FIELDS = (
-    "id, name, email, phone, language, difficulty, "
-    "learning_goal, needs_onboarding, provider, status, "
-    "auth_user_id, cefr_level, overall_score"
+    "id", "name", "email", "phone", "language", "difficulty",
+    "learning_goal", "needs_onboarding", "provider", "status",
+    "auth_user_id", "cefr_level", "overall_score",
 )
 
 
-# ── Token verification ────────────────────────────────────────────────────────
-
-def _decode_jwt_sub(token: str) -> str | None:
-    """
-    Extract the `sub` (user UUID) from a Supabase JWT without verifying
-    the signature — we verify by calling the admin API next.
-    No third-party JWT library required.
-    """
-    try:
-        payload_b64 = token.split(".")[1]
-        # Fix missing base64 padding
-        payload_b64 += "=" * (-len(payload_b64) % 4)
-        payload = json.loads(base64.urlsafe_b64decode(payload_b64))
-        return payload.get("sub")
-    except Exception:
-        return None
+def _student_dict(s: Student) -> dict:
+    return {f: getattr(s, f, None) for f in STUDENT_FIELDS}
 
 
-def _verify_token(access_token: str):
-    """
-    Verify a Supabase access token and return the auth user object, or None.
-
-    Uses admin.get_user_by_id() instead of auth.get_user(token) because
-    the latter causes HTTP 422 in many supabase-py versions when the client
-    is initialised with the service key.
-    """
-    if not access_token:
-        return None
-
-    sub = _decode_jwt_sub(access_token)
-    if not sub:
-        logger.warning("Could not decode JWT sub claim")
-        return None
-
-    try:
-        res = supabase.auth.admin.get_user_by_id(sub)
-        return res.user if res else None
-    except Exception as exc:
-        logger.error("admin.get_user_by_id failed for sub=%s: %s", sub, exc)
-        return None
+def _issue_token(student_id: str) -> str:
+    return create_access_token(identity=student_id)
 
 
-# ── DB helpers ────────────────────────────────────────────────────────────────
+# ── Register ──────────────────────────────────────────────────────────────────
 
-def _fetch_student(auth_user_id: str) -> dict | None:
-    """
-    Return the students row for this auth_user_id, or None if not found.
-    Uses .maybe_single() — NOT .single() — so it returns None instead of
-    raising a PostgREST 406 when the row doesn't exist yet.
-    """
-    try:
-        res = (
-            supabase.table("students")
-            .select(STUDENT_FIELDS)
-            .eq("auth_user_id", auth_user_id)
-            .maybe_single()   # ← critical: returns None, never raises on 0 rows
-            .execute()
-        )
-        return res.data      # None when no row found
-    except Exception as exc:
-        logger.error("_fetch_student error auth_user_id=%s: %s", auth_user_id, exc)
-        return None
+@student_auth_bp.route("/register", methods=["POST"])
+def register():
+    data     = request.get_json(silent=True) or {}
+    name     = (data.get("name") or "").strip()
+    email    = (data.get("email") or "").strip().lower()
+    password = (data.get("password") or "")
 
+    if not name or not email or not password:
+        return jsonify({"error": "Name, email, and password are required."}), 400
+    if len(password) < 8:
+        return jsonify({"error": "Password must be at least 8 characters."}), 400
+    if "@" not in email:
+        return jsonify({"error": "Invalid email address."}), 400
 
-def _extract_name(user) -> str:
-    meta = user.user_metadata or {}
-    return (
-        meta.get("full_name")
-        or meta.get("name")
-        or meta.get("user_name")
-        or (user.email.split("@")[0] if user.email else "Student")
+    if Student.query.filter_by(email=email).first():
+        return jsonify({"error": "An account with this email already exists."}), 409
+
+    hashed = bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+
+    student = Student(
+        id               = str(uuid.uuid4()),
+        name             = name,
+        email            = email,
+        password_hash    = hashed,
+        phone            = data.get("phone") or None,
+        language         = data.get("language") or "English",
+        difficulty       = data.get("difficulty") or "intermediate",
+        learning_goal    = data.get("learning_goal") or None,
+        provider         = "email",
+        needs_onboarding = True,
+        status           = "signed_up",
     )
+    try:
+        db.session.add(student)
+        db.session.commit()
+    except Exception as exc:
+        db.session.rollback()
+        logger.error("Register error: %s", exc)
+        return jsonify({"error": "Could not create account."}), 500
+
+    token = _issue_token(student.id)
+    logger.info("Registered student: %s", email)
+    return jsonify({"ok": True, "access_token": token, "student": _student_dict(student)}), 201
 
 
-def _extract_provider(user) -> str:
-    app = user.app_metadata or {}
-    providers = app.get("providers") or []
-    return providers[0] if providers else (app.get("provider") or "email")
+# ── Login ─────────────────────────────────────────────────────────────────────
+
+@student_auth_bp.route("/login", methods=["POST"])
+def login():
+    data     = request.get_json(silent=True) or {}
+    email    = (data.get("email") or "").strip().lower()
+    password = (data.get("password") or "")
+
+    if not email or not password:
+        return jsonify({"error": "Email and password are required."}), 400
+
+    student = Student.query.filter_by(email=email).first()
+    if not student or not student.password_hash:
+        return jsonify({"error": "Invalid credentials."}), 401
+
+    if not bcrypt.checkpw(password.encode(), student.password_hash.encode()):
+        return jsonify({"error": "Invalid credentials."}), 401
+
+    token = _issue_token(student.id)
+    logger.info("Student login: %s", email)
+    return jsonify({"ok": True, "access_token": token, "student": _student_dict(student)})
 
 
-# ── Routes ────────────────────────────────────────────────────────────────────
+# ── Sync (compatibility shim) ─────────────────────────────────────────────────
+# Old frontend called /sync with a Supabase access_token.
+# New frontend calls /sync with our JWT.
+# This route now accepts our JWT, updates optional quiz fields, returns student.
 
 @student_auth_bp.route("/sync", methods=["POST"])
 def sync_student():
-    """
-    POST /auth/student/sync
-    Body: { access_token, language?, difficulty?, learning_goal? }
-
-    Called after every successful sign-in (email or OAuth).
-    Upserts the public.students row and returns it.
-
-    Three cases:
-      1. Row already linked by auth_user_id   → refresh email/provider
-      2. Email match but no auth_user_id      → link existing quiz-lead row
-      3. Brand-new user                       → insert stub row
-    """
     data         = request.get_json(silent=True) or {}
     access_token = (data.get("access_token") or "").strip()
 
     if not access_token:
         return jsonify({"error": "Missing access_token."}), 400
 
-    supabase_user = _verify_token(access_token)
-    if not supabase_user:
+    try:
+        decoded    = decode_token(access_token)
+        student_id = decoded["sub"]
+    except Exception:
         return jsonify({"error": "Invalid or expired token."}), 401
 
-    auth_user_id = str(supabase_user.id)
-    email        = (supabase_user.email or "").lower()
-    name         = _extract_name(supabase_user)
-    provider     = _extract_provider(supabase_user)
+    student = db.session.get(Student, student_id)
+    if not student:
+        return jsonify({"error": "Student not found."}), 404
+
+    # Update optional quiz fields if provided
+    for field in ("language", "difficulty", "learning_goal"):
+        val = data.get(field)
+        if val:
+            setattr(student, field, val)
 
     try:
-        # ── Case 1: already linked ────────────────────────────────────────
-        existing = _fetch_student(auth_user_id)
-        if existing:
-            supabase.table("students").update({
-                "email":    email,
-                "name":     existing.get("name") or name,
-                "provider": provider,
-            }).eq("auth_user_id", auth_user_id).execute()
-
-            student = _fetch_student(auth_user_id)
-            logger.info("sync: updated auth_user_id=%s", auth_user_id)
-            return jsonify({"ok": True, "student": student}), 200
-
-        # ── Case 2: email exists but not yet linked (quiz lead) ──────────
-        email_rows = (
-            supabase.table("students")
-            .select("id")
-            .eq("email", email)
-            .limit(1)
-            .execute()
-        ).data or []
-
-        if email_rows:
-            student_id = email_rows[0]["id"]
-            supabase.table("students").update({
-                "auth_user_id": auth_user_id,
-                "provider":     provider,
-                "name":         name,
-                "email":        email,
-            }).eq("id", student_id).execute()
-
-            student = _fetch_student(auth_user_id)
-            logger.info("sync: linked email=%s → auth_user_id=%s", email, auth_user_id)
-            return jsonify({"ok": True, "student": student}), 200
-
-        # ── Case 3: brand-new student ────────────────────────────────────
-        insert_data = {
-            "id":               str(uuid.uuid4()),
-            "auth_user_id":     auth_user_id,
-            "name":             name,
-            "email":            email,
-            "provider":         provider,
-            "needs_onboarding": True,
-            "status":           "signed_up",
-            "language":         data.get("language")    or "English",
-            "difficulty":       data.get("difficulty")  or "intermediate",
-            "learning_goal":    data.get("learning_goal"),
-        }
-        supabase.table("students").insert(insert_data).execute()
-
-        student = _fetch_student(auth_user_id)
-        if not student:
-            # Extremely rare: insert succeeded but fetch returned nothing
-            logger.error("sync: insert succeeded but fetch returned None for %s", auth_user_id)
-            return jsonify({"error": "Profile created but could not be retrieved."}), 500
-
-        logger.info("sync: created student auth_user_id=%s email=%s", auth_user_id, email)
-        return jsonify({"ok": True, "student": student}), 201
-
+        db.session.commit()
     except Exception as exc:
-        logger.error("sync upsert error: %s", exc, exc_info=True)
-        return jsonify({"error": "Server error during student sync."}), 500
+        db.session.rollback()
+        logger.error("Sync error: %s", exc)
+        return jsonify({"error": "Could not sync profile."}), 500
 
+    return jsonify({"ok": True, "student": _student_dict(student)})
+
+
+# ── Me ────────────────────────────────────────────────────────────────────────
 
 @student_auth_bp.route("/me", methods=["POST"])
 def me():
-    """
-    POST /auth/student/me
-    Body: { access_token }
-
-    Returns the student profile for the authenticated token.
-    Used by AuthContext on every app boot to restore the session.
-    """
     data         = request.get_json(silent=True) or {}
     access_token = (data.get("access_token") or "").strip()
 
     if not access_token:
         return jsonify({"error": "Missing access_token."}), 400
 
-    supabase_user = _verify_token(access_token)
-    if not supabase_user:
+    try:
+        decoded    = decode_token(access_token)
+        student_id = decoded["sub"]
+    except Exception:
         return jsonify({"error": "Invalid or expired token."}), 401
 
-    student = _fetch_student(str(supabase_user.id))
+    student = db.session.get(Student, student_id)
     if not student:
         return jsonify({"error": "Student profile not found."}), 404
 
-    return jsonify({"ok": True, "student": student}), 200
+    return jsonify({"ok": True, "student": _student_dict(student)})
+
+
+# ── Logout ────────────────────────────────────────────────────────────────────
+
+@student_auth_bp.route("/logout", methods=["POST"])
+def logout():
+    # JWT is stateless — client discards the token.
+    # For token blacklisting add flask-jwt-extended blocklist later.
+    return jsonify({"ok": True})
+
+
+# ── Forgot password ───────────────────────────────────────────────────────────
+
+@student_auth_bp.route("/forgot-password", methods=["POST"])
+def forgot_password():
+    data  = request.get_json(silent=True) or {}
+    email = (data.get("email") or "").strip().lower()
+
+    if not email:
+        return jsonify({"error": "Email is required."}), 400
+
+    student = Student.query.filter_by(email=email).first()
+    # Always return 200 to avoid email enumeration
+    if not student:
+        return jsonify({"ok": True, "message": "If that email exists, a reset link has been sent."})
+
+    # Invalidate old tokens
+    PasswordResetToken.query.filter_by(student_id=student.id, used=False).delete()
+
+    token_val = secrets.token_urlsafe(48)
+    expires   = datetime.now(timezone.utc) + timedelta(
+        minutes=settings.PASSWORD_RESET_TOKEN_TTL_MINUTES
+    )
+    db.session.add(PasswordResetToken(
+        student_id=student.id,
+        token=token_val,
+        expires_at=expires,
+    ))
+    try:
+        db.session.commit()
+    except Exception as exc:
+        db.session.rollback()
+        logger.error("Forgot-password DB error: %s", exc)
+        return jsonify({"error": "Server error."}), 500
+
+    reset_url = f"{settings.FRONTEND_URL}/reset-password?token={token_val}"
+    try:
+        from services.email_service import send_email
+        send_email(
+            to=email,
+            subject="Reset your Lingua password",
+            text_body=(
+                f"Hi {student.name or 'there'},\n\n"
+                f"Click the link below to reset your password (expires in "
+                f"{settings.PASSWORD_RESET_TOKEN_TTL_MINUTES} minutes):\n\n"
+                f"{reset_url}\n\n"
+                f"If you didn't request this, ignore this email."
+            ),
+            context_data={"reset_url": reset_url, "student_name": student.name},
+        )
+    except Exception as exc:
+        logger.error("Reset email failed: %s", exc)
+
+    return jsonify({"ok": True, "message": "If that email exists, a reset link has been sent."})
+
+
+# ── Reset password ────────────────────────────────────────────────────────────
+
+@student_auth_bp.route("/reset-password", methods=["POST"])
+def reset_password():
+    data      = request.get_json(silent=True) or {}
+    token_val = (data.get("token") or "").strip()
+    password  = (data.get("password") or "")
+
+    if not token_val or not password:
+        return jsonify({"error": "Token and new password are required."}), 400
+    if len(password) < 8:
+        return jsonify({"error": "Password must be at least 8 characters."}), 400
+
+    record = PasswordResetToken.query.filter_by(token=token_val, used=False).first()
+    if not record:
+        return jsonify({"error": "Invalid or expired reset token."}), 400
+    if record.expires_at < datetime.now(timezone.utc):
+        return jsonify({"error": "Reset token has expired. Request a new one."}), 400
+
+    student = db.session.get(Student, record.student_id)
+    if not student:
+        return jsonify({"error": "Account not found."}), 404
+
+    try:
+        student.password_hash = bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+        record.used = True
+        db.session.commit()
+    except Exception as exc:
+        db.session.rollback()
+        logger.error("Reset password DB error: %s", exc)
+        return jsonify({"error": "Could not update password."}), 500
+
+    new_token = _issue_token(student.id)
+    logger.info("Password reset for student: %s", student.email)
+    return jsonify({"ok": True, "access_token": new_token})
