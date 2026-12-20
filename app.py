@@ -17,6 +17,10 @@ from routes.student_auth import student_auth_bp
 from services.ai_service import load_store
 from services.email_service import start_outbox_worker
 from routes.meeting import meeting_bp
+from routes.admin_tutors import admin_tutors_bp 
+from routes.student import student_bp
+from routes.tutor import tutor_bp
+from routes.tutors_public import tutors_bp
 
 
 logging.basicConfig(
@@ -54,17 +58,21 @@ def create_app() -> Flask:
     CORS(app, resources={r"/*": {"origins": settings.CORS_ORIGINS}}, supports_credentials=True)
     logger.info("CORS enabled for origins: %s", settings.CORS_ORIGINS)
 
+
     # ── Blueprints ────────────────────────────────────────────
-    app.register_blueprint(auth_bp)
-    app.register_blueprint(admin_bp)
-    app.register_blueprint(quiz_bp)
-    app.register_blueprint(slots_bp)
-    app.register_blueprint(student_auth_bp)
-    app.register_blueprint(classes_bp)
-    app.register_blueprint(meeting_bp)
+    for bp in (
+        auth_bp, admin_bp, quiz_bp, slots_bp, classes_bp, meeting_bp,
+        admin_tutors_bp, student_bp, tutor_bp, tutors_bp,
+        student_auth_bp,          # old student routes; remove once the frontend uses /auth/register and /auth/login
+    ):
+        app.register_blueprint(bp)
 
-    load_store()
+    # load_store() needs an app context to read the questions from PostgreSQL
 
+    with app.app_context():
+        load_store()
+
+        
     # ── Error handlers ────────────────────────────────────────
     @app.errorhandler(404)
     def not_found(e):

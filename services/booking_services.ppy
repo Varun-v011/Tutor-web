@@ -1,0 +1,196 @@
+"""
+services/booking_service.py
+Shared booking / slot rules for the student, tutor, admin and slot routes.
+
+Booking statuses:  scheduled | completed | no_show | cancelled
+"""
+import logging
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+from config.settings import settings
+from extensions import db
+from models.tables import DemoBooking, DemoSlot, QuizAttempt, Student
+
+logger = logging.getLogger(__name__)
+
+JOIN_EARLY_MIN      = 15     # classroom opens this long before the start (same as routes/meeting.py)
+JOIN_LATE_MIN       = 30     # ...and stays open this long after the end
+CANCEL_BEFORE_HOURS = 2      # students cannot cancel closer to the start than this
+MAX_SLOT_HOURS      = 4
+
+
+# ── time helpers ──────────────────────────────────────────────────────────────
+
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def parse_dt(value) -> datetime:
+    """Parse ISO 8601. Naive values are read in CALENDAR_TIMEZONE (needs `pip install tzdata` on Windows)."""
+    dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=ZoneInfo(settings.CALENDAR_TIMEZONE))
+    return dt
+
+
+def booking_end(b: DemoBooking) -> datetime:
+    return b.booking_end or (b.booking_start + timedelta(minutes=settings.EVENT_DURATION_MINUTES))
+
+
+def is_active_booking(b: DemoBooking, now: datetime | None = None) -> bool:
+    """Scheduled and not yet over. A session nobody marked after it ended does not block new bookings."""
+    now = now or now_utc()
+    if b.status != "scheduled" or not b.booking_start:
+        return False
+    return booking_end(b) + timedelta(minutes=JOIN_LATE_MIN) >= now
+
+
+# ── profiles ──────────────────────────────────────────────────────────────────
+
+def student_for(user) -> Student:
+    """The student profile for a logged-in student, created on the spot if missing. Caller commits."""
+    if user.student_profile:
+        return user.student_profile
+    student = Student(
+        user_id=user.id, name=user.name, email=user.email, phone=user.phone,
+        provider="email", status="signed_up", needs_onboarding=True,
+    )
+    db.session.add(student)
+    db.session.flush()
+    return student
+
+
+# ── quiz history summaries ────────────────────────────────────────────────────
+
+def skills_from_attempt(attempt: QuizAttempt) -> dict:
+    """Group per-question scores by skill -> strengths (>=80%) and weaknesses (<60%)."""
+    by_skill: dict[str, list[int]] = {}
+    for row in (attempt.per_question or []):
+        if row.get("score") is None:
+            continue
+        by_skill.setdefault(row.get("skill") or "General", []).append(row["score"])
+    strengths  = [s for s, v in by_skill.items() if sum(v) / (len(v) * 20) >= 0.8]
+    weaknesses = [s for s, v in by_skill.items() if sum(v) / (len(v) * 20) < 0.6]
+    return {"strengths": strengths, "weaknesses": weaknesses}
+
+
+def attempt_summary(attempt: QuizAttempt, detail: bool = False) -> dict:
+    d = {
+        "id": attempt.id, "language": attempt.language, "difficulty": attempt.difficulty,
+        "overall_score": attempt.overall_score, "cefr_level": attempt.cefr_level,
+        "pending_review": bool(attempt.pending_review),
+        "created_at": attempt.created_at.isoformat() if attempt.created_at else None,
+        **skills_from_attempt(attempt),
+    }
+    if detail:
+        d["per_question"] = attempt.per_question or []
+    return d
+
+
+def latest_attempt(student_id: str, language: str | None = None) -> QuizAttempt | None:
+    q = QuizAttempt.query.filter_by(student_id=student_id)
+    if language:
+        q = q.filter(QuizAttempt.language == language)
+    return q.order_by(QuizAttempt.created_at.desc()).first()
+
+
+# ── booking views ─────────────────────────────────────────────────────────────
+
+def join_state(b: DemoBooking, now: datetime | None = None) -> dict:
+    now    = now or now_utc()
+    opens  = b.booking_start - timedelta(minutes=JOIN_EARLY_MIN)
+    closes = booking_end(b) + timedelta(minutes=JOIN_LATE_MIN)
+    state  = "upcoming" if now < opens else ("open" if now <= closes else "ended")
+    return {"state": state, "opens_at": opens.isoformat(), "closes_at": closes.isoformat()}
+
+
+def booking_dict(b: DemoBooking, viewer: str = "student") -> dict:
+    """viewer = 'student' | 'tutor'. Tutors also get the student's level and weak skills."""
+    slot  = b.slot
+    tutor = b.tutor or (slot.tutor if slot else None)
+    js    = join_state(b)
+
+    d = {
+        "id": b.id,
+        "status": b.status,
+        "start": b.booking_start.isoformat() if b.booking_start else None,
+        "end": booking_end(b).isoformat() if b.booking_start else None,
+        "language": (slot.language if slot and slot.language else None) or (b.student.language if b.student else None),
+        "tutor": {"id": tutor.id, "name": tutor.name} if tutor else None,
+        "join_path": f"/classroom/{b.id}",       # frontend route; the logged-in user needs no key
+        "join_state": js["state"],
+        "opens_at": js["opens_at"],
+        "can_join": b.status == "scheduled" and (viewer == "tutor" or js["state"] == "open"),
+    }
+
+    if viewer == "tutor" and b.student:
+        s = b.student
+        d["student"] = {
+            "id": s.id, "name": s.name, "language": s.language,
+            "cefr_level": s.cefr_level, "learning_goal": s.learning_goal,
+        }
+        att = latest_attempt(s.id)
+        if att:
+            d["student"]["latest_quiz"] = attempt_summary(att)
+    return d
+
+
+# ── cancel ────────────────────────────────────────────────────────────────────
+
+def cancel_booking(b: DemoBooking) -> None:
+    """Mark cancelled, free the seat, and reset the student's status. Caller commits."""
+    b.status = "cancelled"
+
+    if b.slot_id:
+        slot = db.session.get(DemoSlot, b.slot_id, with_for_update=True)
+        if slot and (slot.booked_seats or 0) > 0:
+            slot.booked_seats -= 1
+
+    student = b.student
+    if student and student.status == "demo_booked":
+        others = [x for x in DemoBooking.query.filter(
+            DemoBooking.student_id == student.id,
+            DemoBooking.status == "scheduled",
+            DemoBooking.id != b.id,
+        ).all() if is_active_booking(x)]
+        if not others:
+            student.status = "signed_up"
+
+
+# ── slots ─────────────────────────────────────────────────────────────────────
+
+def validate_slot_times(start: datetime, end: datetime) -> None:
+    if end <= start:
+        raise ValueError("The end time must be after the start time.")
+    if start <= now_utc():
+        raise ValueError("The slot must start in the future.")
+    if end - start > timedelta(hours=MAX_SLOT_HOURS):
+        raise ValueError(f"A slot can be at most {MAX_SLOT_HOURS} hours long.")
+
+
+def tutor_has_conflict(tutor_id: str, start: datetime, end: datetime) -> bool:
+    return DemoSlot.query.filter(
+        DemoSlot.tutor_id == tutor_id,
+        DemoSlot.is_active.is_(True),
+        DemoSlot.slot_start < end,
+        DemoSlot.slot_end > start,
+    ).first() is not None
+
+
+def make_slot(*, tutor_id, language, start, end, max_seats=1, title="Demo Session Slot") -> DemoSlot:
+    """Create (but do not commit) a slot. With MEETING_PROVIDER=google it also creates the Calendar event."""
+    cal = {"meet_link": None, "html_link": None, "event_id": None}
+    if settings.MEETING_PROVIDER == "google":
+        from services.google_calendar_service import create_slot_event
+        made = create_slot_event(slot_start=start, slot_end=end, title=title)
+        cal = {"meet_link": made["meet_link"], "html_link": made["html_link"], "event_id": made["event_id"]}
+
+    slot = DemoSlot(
+        tutor_id=tutor_id, language=language,
+        slot_start=start, slot_end=end,
+        max_seats=max(1, int(max_seats)), booked_seats=0, is_active=True,
+        meet_link=cal["meet_link"], html_link=cal["html_link"], calendar_event_id=cal["event_id"],
+    )
+    db.session.add(slot)
+    return slot
